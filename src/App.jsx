@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { loadCache, saveCache, pullAll, queueUpsert, queueDelete, drainOutbox, pendingCount, clearCloud, logAudit, pullAuditLog } from "./lib/sync.js";
+import { PERFUME_CATEGORIES, ML_INPUT_CATEGORIES, OIL_ML, GENDERS, isPerfumeCategory, parseMl, parseMoney, sizeForPerfume, saleName, mergeCategories, migrateCategories, parseList, rowsToProducts } from "./lib/perfume.js";
 import { periodRange, inRange, expenseDay, expensesInRange, sumAmounts, grossProfitFor, expensesByCategory, makeBuckets, localTodayISO } from "./lib/finance.js";
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -42,7 +43,7 @@ const nowStamp = () => new Date().toISOString();
 
 const EXPENSE_CATEGORIES = ["Rent", "Wages", "Transport", "Utilities", "Packaging", "Marketing", "Repairs", "Supplies", "Taxes & Levies", "Other"];
 
-const CATEGORIES = ["Dresses", "Tops", "Bottoms", "Footwear", "Bags", "Accessories", "Jewellery", "Fragrance", "Other"];
+const CATEGORIES = ["Dresses", "Tops", "Bottoms", "Footwear", "Bags", "Accessories", "Jewellery", ...PERFUME_CATEGORIES, "Other"];
 
 // ── Seed data ────────────────────────────────────────────────────────────────
 function seed() {
@@ -55,7 +56,7 @@ function seed() {
       { id: uid(), name: "Structured Tote Bag",    category: "Bags",        sku: "TWS-BG-005", cost: 160, price: 380, qty: 5,  threshold: 2, size: "—",   color: "Wine" },
       { id: uid(), name: "Gold Hoop Earrings",     category: "Jewellery",   sku: "TWS-JW-006", cost: 30,  price: 90,  qty: 20, threshold: 5, size: "—",   color: "Gold" },
       { id: uid(), name: "Statement Silk Scarf",   category: "Accessories", sku: "TWS-AC-007", cost: 40,  price: 110, qty: 15, threshold: 4, size: "—",   color: "Rose" },
-      { id: uid(), name: "Signature Eau de Parfum",category: "Fragrance",   sku: "TWS-FR-008", cost: 90,  price: 220, qty: 3,  threshold: 3, size: "50ml",color: "—" },
+      { id: uid(), name: "Signature Eau de Parfum",category: "Perfumes",    sku: "TWS-FR-008", cost: 90,  price: 220, qty: 3,  threshold: 3, size: "50ml",color: "—" },
     ],
     sales: [],
     customers: [
@@ -295,7 +296,7 @@ export default function App() {
   const [session, setSession] = useState(() => {
     try { const r = sessionStorage.getItem(AUTH_KEY); return r ? JSON.parse(r) : null; } catch (_) { return null; }
   });
-  const [db, setDbState] = useState(() => loadCache() || seed());
+  const [db, setDbState] = useState(() => migrateAndQueue(loadCache() || seed()));
   const [tab, setTab] = useState("dashboard");
   const [toast, setToast] = useState(null);
   const [syncStatus, setSyncStatus] = useState({ state: "idle", pending: pendingCount() });
@@ -317,7 +318,7 @@ export default function App() {
       const writeCountAtStart = localWriteCountRef.current;
       setSyncStatus(s => ({ ...s, state: "syncing" }));
       try {
-        const cloud = await pullAll();
+        const cloud = migrateAndQueue(await pullAll());
         if (!cancelled) {
           if (localWriteCountRef.current === writeCountAtStart) {
             // No local writes happened while this pull was in flight — safe to apply.
@@ -355,7 +356,7 @@ export default function App() {
     const writeCountAtStart = localWriteCountRef.current;
     setSyncStatus(s => ({ ...s, state: "syncing" }));
     try {
-      const cloud = await pullAll();
+      const cloud = migrateAndQueue(await pullAll());
       if (localWriteCountRef.current === writeCountAtStart) {
         setDbState(cloud);
         saveCache(cloud);
@@ -500,7 +501,7 @@ function Dashboard({ db, setTab }) {
       if (p.sizes && p.sizes.length > 0) {
         p.sizes.forEach(s => restockLines.push({ productId: p.id, productName: p.name, size: s.size, qty: s.qty, threshold: p.threshold, category: p.category }));
       } else {
-        restockLines.push({ productId: p.id, productName: p.name, size: null, qty: p.qty, threshold: p.threshold, category: p.category });
+        restockLines.push({ productId: p.id, productName: saleName(p), size: null, qty: p.qty, threshold: p.threshold, category: p.category });
       }
     });
     const lowStock = restockLines.filter(l => l.qty <= l.threshold && l.qty > 0);
@@ -526,7 +527,7 @@ function Dashboard({ db, setTab }) {
 
   // Category donut
   const catSegments = useMemo(() => {
-    const palette = [W.wine, W.accent, W.rose, W.gold, "#8a3846", "#b56576", "#6d213c", "#c9a24c", "#9b8487"];
+    const palette = [W.wine, W.accent, W.rose, W.gold, "#8a3846", "#b56576", "#6d213c", "#c9a24c", "#9b8487", "#5b7f95", "#7a9e7e", "#d98c5f", "#4f4a6b", "#a89f91"];
     const map = {};
     products.forEach(p => { map[p.category] = (map[p.category] || 0) + p.qty; });
     return Object.entries(map).map(([k, v], i) => ({ label: k, value: v, color: palette[i % palette.length] }));
@@ -749,11 +750,22 @@ function SectionTitle({ title, subtitle, action }) {
   );
 }
 
+// Old "Fragrance" items become "Perfumes". Changed items are queued so the cloud copy
+// is corrected too (otherwise the next pull would bring "Fragrance" back).
+function migrateAndQueue(d) {
+  const r = migrateCategories(d);
+  try {
+    r.changed.forEach(p => queueUpsert("products", p));
+    if (r.settingsChanged) queueUpsert("settings", r.db.settings);
+  } catch (_) {}
+  return r.db;
+}
+
 // ── INVENTORY ────────────────────────────────────────────────────────────────
 function Inventory({ db, setDb, showToast, session }) {
   const { products, settings } = db;
   const customCategories = settings?.customCategories || [];
-  const allCategories = [...CATEGORIES, ...customCategories];
+  const allCategories = mergeCategories(CATEGORIES, customCategories);
 
   const [search, setSearch] = useState("");
   const [cat, setCat] = useState("All");
@@ -762,17 +774,19 @@ function Inventory({ db, setDb, showToast, session }) {
   const [showSizePopup, setShowSizePopup] = useState(false);
   const [showNewCatPopup, setShowNewCatPopup] = useState(false);
   const [newCatName, setNewCatName] = useState("");
+  const [showQuickAdd, setShowQuickAdd] = useState(false);
+  const [costWarned, setCostWarned] = useState(false);
 
-  const blank = { name: "", category: "Dresses", sku: "", cost: "", price: "", qty: "", threshold: 3, size: "", color: "", sizes: [] };
+  const blank = { name: "", category: "Dresses", sku: "", cost: "", price: "", qty: "", threshold: 3, size: "", color: "", sizes: [], brand: "", gender: "", ml: "" };
   const [form, setForm] = useState(blank);
 
   const filtered = products.filter(p =>
     (cat === "All" || p.category === cat) &&
-    (p.name.toLowerCase().includes(search.toLowerCase()) || p.sku?.toLowerCase().includes(search.toLowerCase()))
+    (p.name.toLowerCase().includes(search.toLowerCase()) || p.sku?.toLowerCase().includes(search.toLowerCase()) || p.brand?.toLowerCase().includes(search.toLowerCase()))
   );
 
-  const openAdd = () => { setForm(blank); setEditing(null); setShowModal(true); };
-  const openEdit = (p) => { setForm({ ...p, sizes: p.sizes || [] }); setEditing(p.id); setShowModal(true); };
+  const openAdd = () => { setForm(blank); setEditing(null); setCostWarned(false); setShowModal(true); };
+  const openEdit = (p) => { setForm({ ...p, sizes: p.sizes || [], brand: p.brand || "", gender: p.gender || "", ml: parseMl(p.size) }); setEditing(p.id); setCostWarned(false); setShowModal(true); };
 
   const saveNewCategory = () => {
     const name = newCatName.trim();
@@ -795,9 +809,14 @@ function Inventory({ db, setDb, showToast, session }) {
     if (!form.name.trim()) { showToast("Product name is required", "err"); return; }
     const hasSizes = form.sizes && form.sizes.length > 0;
     const totalQty = hasSizes ? form.sizes.reduce((a, s) => a + (Number(s.qty) || 0), 0) : (Number(form.qty) || 0);
-    const sizeLabel = hasSizes ? form.sizes.map(s => s.size).join(", ") : form.size;
+    const isPf = isPerfumeCategory(form.category);
+    if (isPf && !hasSizes && !(Number(form.cost) > 0) && !costWarned) { setCostWarned(true); return; }
+    const sizeLabel = hasSizes ? form.sizes.map(s => s.size).join(", ") : (isPf ? sizeForPerfume(form.category, form.ml) : form.size);
+    const { ml: _ml, ...formRest } = form;
     const item = {
-      ...form,
+      ...formRest,
+      brand: (form.brand || "").trim(),
+      gender: form.gender || "",
       id: editing || uid(),
       cost: Number(form.cost) || 0,
       price: Number(form.price) || 0,
@@ -824,6 +843,15 @@ function Inventory({ db, setDb, showToast, session }) {
 
   const cats = ["All", ...allCategories];
   const hasSizes = form.sizes && form.sizes.length > 0;
+  const isPf = isPerfumeCategory(form.category);
+
+  const saveQuickAdd = (items) => {
+    setDb(prev => ({ ...prev, products: [...items, ...prev.products] }));
+    items.forEach(it => queueUpsert("products", it));
+    logAudit({ actor: session?.name, role: session?.role, action: "created", entity: "product", entityId: items[0]?.id, summary: `Quick-added ${items.length} perfume item${items.length !== 1 ? "s" : ""}` });
+    setShowQuickAdd(false);
+    showToast(`${items.length} item${items.length !== 1 ? "s" : ""} added`);
+  };
 
   // Worst-case stock status across a product's sizes (for the list row's dot)
   const productStockStatus = (p) => {
@@ -837,9 +865,9 @@ function Inventory({ db, setDb, showToast, session }) {
 
   return (
     <div>
-      <SectionTitle title="Inventory" subtitle={`${products.length} products`} action={<Btn onClick={openAdd} small>✚ Add Item</Btn>} />
+      <SectionTitle title="Inventory" subtitle={`${products.length} products`} action={<div style={{ display: "flex", gap: 8 }}><Btn onClick={() => setShowQuickAdd(true)} small kind="ghost">🌸 Quick Add</Btn><Btn onClick={openAdd} small>✚ Add Item</Btn></div>} />
 
-      <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by name or SKU…" style={{ ...inputStyle, marginBottom: 12 }} />
+      <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by name, brand or SKU…" style={{ ...inputStyle, marginBottom: 12 }} />
 
       <div style={{ display: "flex", gap: 7, overflowX: "auto", paddingBottom: 6, marginBottom: 14 }}>
         {cats.map(c => (
@@ -864,6 +892,8 @@ function Inventory({ db, setDb, showToast, session }) {
                 <div style={{ fontSize: 14.5, fontWeight: 700, color: W.ink, marginBottom: 3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</div>
                 <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                   <span style={{ fontSize: 11.5, color: W.muted }}>{p.category}</span>
+                  {p.brand && <span style={{ fontSize: 11.5, color: W.muted }}>· {p.brand}</span>}
+                  {p.gender && <span style={{ fontSize: 11.5, color: W.muted }}>· {p.gender}</span>}
                   {p.size && p.size !== "—" && <span style={{ fontSize: 11.5, color: W.muted }}>· {p.size}</span>}
                   <StockDot qty={stockStat.qty} threshold={stockStat.threshold} />
                 </div>
@@ -885,6 +915,7 @@ function Inventory({ db, setDb, showToast, session }) {
               <select style={inputStyle} value={form.category} onChange={e => {
                 if (e.target.value === "__new__") { setShowNewCatPopup(true); return; }
                 setForm(f => ({ ...f, category: e.target.value }));
+                setCostWarned(false);
               }}>
                 {allCategories.map(c => <option key={c}>{c}</option>)}
                 <option value="__new__">+ Add New Category…</option>
@@ -897,14 +928,14 @@ function Inventory({ db, setDb, showToast, session }) {
             <Field label="Selling Price (GH₵)"><input type="number" style={inputStyle} value={form.price} onChange={e => setForm(f => ({ ...f, price: e.target.value }))} placeholder="0.00" /></Field>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: hasSizes ? "1fr 1fr" : "1fr 1fr 1fr", gap: 12 }}>
+          <div style={{ display: "grid", gridTemplateColumns: (hasSizes || isPf) ? "1fr 1fr" : "1fr 1fr 1fr", gap: 12 }}>
             {!hasSizes && <Field label="Quantity"><input type="number" style={inputStyle} value={form.qty} onChange={e => setForm(f => ({ ...f, qty: e.target.value }))} placeholder="0" /></Field>}
             <Field label="Low Alert"><input type="number" style={inputStyle} value={form.threshold} onChange={e => setForm(f => ({ ...f, threshold: e.target.value }))} placeholder="3" /></Field>
-            <Field label="Size">
+            {(!isPf || hasSizes) && <Field label="Size">
               <button type="button" onClick={() => setShowSizePopup(true)} style={{ ...inputStyle, textAlign: "left", cursor: "pointer", color: hasSizes ? W.ink : W.muted, background: "#fff" }}>
                 {hasSizes ? `${form.sizes.length} size${form.sizes.length !== 1 ? "s" : ""} set` : (form.size || "Tap to set size(s)")}
               </button>
-            </Field>
+            </Field>}
           </div>
 
           {hasSizes && (
@@ -915,7 +946,28 @@ function Inventory({ db, setDb, showToast, session }) {
             </div>
           )}
 
-          <Field label="Colour"><input style={inputStyle} value={form.color} onChange={e => setForm(f => ({ ...f, color: e.target.value }))} placeholder="e.g. Wine" /></Field>
+          {isPf && (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+              <Field label="Brand"><input style={inputStyle} value={form.brand || ""} onChange={e => setForm(f => ({ ...f, brand: e.target.value }))} placeholder="e.g. Dior" /></Field>
+              <Field label="For">
+                <select style={inputStyle} value={form.gender || ""} onChange={e => setForm(f => ({ ...f, gender: e.target.value }))}>
+                  <option value="">—</option>
+                  {GENDERS.map(g => <option key={g}>{g}</option>)}
+                </select>
+              </Field>
+              {!hasSizes && (OIL_ML[form.category]
+                ? <Field label="Bottle size"><div style={{ ...inputStyle, background: W.blush, color: W.muted }}>{OIL_ML[form.category]} ml</div></Field>
+                : <Field label="Bottle (ml)"><input inputMode="decimal" style={inputStyle} value={form.ml || ""} onChange={e => setForm(f => ({ ...f, ml: e.target.value }))} placeholder="e.g. 50" /></Field>)}
+            </div>
+          )}
+
+          {!isPf && <Field label="Colour"><input style={inputStyle} value={form.color} onChange={e => setForm(f => ({ ...f, color: e.target.value }))} placeholder="e.g. Wine" /></Field>}
+
+          {costWarned && (
+            <div style={{ background: W.amberBg, color: W.amber, borderRadius: 10, padding: "10px 14px", marginBottom: 14, fontSize: 12.5 }}>
+              No cost price entered, so profit on this item will show as the full selling price. Tap <strong>{editing ? "Save" : "Add Item"}</strong> again to continue anyway.
+            </div>
+          )}
 
           {form.cost && form.price && (
             <div style={{ background: W.greenBg, borderRadius: 10, padding: "10px 14px", marginBottom: 14, fontSize: 12.5, color: W.green }}>
@@ -930,6 +982,10 @@ function Inventory({ db, setDb, showToast, session }) {
             <Btn onClick={save}>{editing ? "Save" : "Add Item"}</Btn>
           </div>
         </Modal>
+      )}
+
+      {showQuickAdd && (
+        <QuickAddModal existing={products} defaultCategory={cat !== "All" ? cat : ""} onClose={() => setShowQuickAdd(false)} onSave={saveQuickAdd} />
       )}
 
       {showSizePopup && (
@@ -953,6 +1009,151 @@ function Inventory({ db, setDb, showToast, session }) {
         </Modal>
       )}
     </div>
+  );
+}
+
+// ── QUICK ADD (perfumes): type many rows, or paste a list ───────────────────
+function QuickAddModal({ existing, defaultCategory, onClose, onSave }) {
+  const emptyRow = () => ({ name: "", price: "", cost: "", qty: "1", ml: "", brand: "", gender: "", category: "", _k: uid() });
+  const [category, setCategory] = useState(defaultCategory && PERFUME_CATEGORIES.includes(defaultCategory) ? defaultCategory : "Perfumes");
+  const [brand, setBrand] = useState("");
+  const [gender, setGender] = useState("");
+  const [mode, setMode] = useState("type"); // type | paste
+  const [rows, setRows] = useState(() => Array.from({ length: 5 }, emptyRow));
+  const [pasteText, setPasteText] = useState("");
+  const [pasteInfo, setPasteInfo] = useState(null);
+  const [errors, setErrors] = useState([]);
+  const [warnNoCost, setWarnNoCost] = useState(false);
+
+  const showMl = ML_INPUT_CATEGORIES.includes(category);
+  const setRow = (k, patch) => { setRows(rs => rs.map(r => r._k === k ? { ...r, ...patch } : r)); setWarnNoCost(false); setErrors([]); };
+  const addRows = () => setRows(rs => [...rs, ...Array.from({ length: 5 }, emptyRow)]);
+
+  const readList = () => {
+    const parsed = parseList(pasteText);
+    if (parsed.length === 0) { setPasteInfo({ msg: "Nothing to read — paste your list first.", err: true }); return; }
+    const mapped = parsed.map(r => ({ ...r, _k: uid() }));
+    setRows(mapped);
+    setMode("type");
+    setPasteInfo(null);
+    setWarnNoCost(false);
+    setErrors([]);
+  };
+
+  const isBlank = (r) => !r.name.trim() && !String(r.price).trim() && !String(r.cost).trim();
+  const filled = rows.filter(r => !isBlank(r));
+
+  const existingKey = (name, cat, ml) => `${name.trim().toLowerCase()}|${cat}|${parseMl(ml)}`;
+  const existingSet = useMemo(() => new Set((existing || []).map(p => `${p.name.trim().toLowerCase()}|${p.category}|${parseMl(p.size)}`)), [existing]);
+
+  const save = () => {
+    const probs = [];
+    filled.forEach((r, i) => {
+      const cat = r.category || category;
+      const label = r.name.trim() || `Row ${rows.indexOf(r) + 1}`;
+      if (!r.name.trim()) probs.push(`${label}: name is missing`);
+      if (!(parseMoney(r.price) > 0)) probs.push(`${label}: selling price is missing`);
+      const q = String(r.qty).trim();
+      if (q !== "" && !/^\d+$/.test(q)) probs.push(`${label}: quantity "${q}" must be a whole number`);
+      if (String(r.cost).trim() && !(parseMoney(r.cost) >= 0)) probs.push(`${label}: cost price isn't a number`);
+    });
+    if (filled.length === 0) { setErrors(["Add at least one perfume (name and price)."]); return; }
+    if (probs.length) { setErrors(probs); return; }
+    const noCost = filled.filter(r => !(parseMoney(r.cost) > 0));
+    if (noCost.length && !warnNoCost) { setWarnNoCost(true); return; }
+    const clean = filled.map(r => ({ ...r, price: String(parseMoney(r.price)), cost: String(parseMoney(r.cost) || 0), qty: String(r.qty).trim() === "" ? "0" : r.qty }));
+    onSave(rowsToProducts(clean, { category, brand, gender }, uid));
+  };
+
+  const noCostCount = filled.filter(r => !(parseMoney(r.cost) > 0)).length;
+  const cell = { ...inputStyle, padding: "8px 8px", fontSize: 13, minWidth: 0 };
+
+  return (
+    <Modal title="Quick Add Perfumes" subtitle="Type many items at once, or paste a list" onClose={onClose} wide>
+      <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+        {[["type", "✍️ Type rows"], ["paste", "📋 Paste a list"]].map(([m, label]) => (
+          <button key={m} onClick={() => setMode(m)} style={{ flex: 1, padding: "8px 10px", borderRadius: 9, fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", border: mode === m ? "none" : `1px solid ${W.border}`, background: mode === m ? W.wine : "#fff", color: mode === m ? "#fff" : W.wine }}>{label}</button>
+        ))}
+      </div>
+
+      <Field label="Category (for all rows)">
+        <select style={inputStyle} value={category} onChange={e => setCategory(e.target.value)}>
+          {PERFUME_CATEGORIES.map(c => <option key={c}>{c}</option>)}
+        </select>
+      </Field>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+        <Field label="Brand (optional)"><input style={inputStyle} value={brand} onChange={e => setBrand(e.target.value)} placeholder="e.g. Dior" /></Field>
+        <Field label="For (optional)">
+          <select style={inputStyle} value={gender} onChange={e => setGender(e.target.value)}>
+            <option value="">—</option>
+            {GENDERS.map(g => <option key={g}>{g}</option>)}
+          </select>
+        </Field>
+      </div>
+
+      {mode === "paste" && (
+        <div>
+          <div style={{ fontSize: 12.5, color: W.muted, marginBottom: 8, lineHeight: 1.5 }}>
+            One perfume per line. Works with a copied spreadsheet, or lines like <strong>Sauvage, 250, 5, 150</strong> (name, price, qty, cost) or <strong>Sauvage - ¢250</strong>. A header row (Name, Price, Qty, Cost, Brand, ML, For) is understood.
+          </div>
+          <textarea value={pasteText} onChange={e => setPasteText(e.target.value)} rows={8} placeholder={"Name, Price, Qty, Cost\nSauvage 100ml, 450, 3, 300\nBlack Opium, 380, 2, 250"} style={{ ...inputStyle, fontFamily: "monospace", fontSize: 13, resize: "vertical" }} />
+          {pasteInfo && <div style={{ color: pasteInfo.err ? W.red : W.green, fontSize: 12.5, margin: "6px 0" }}>{pasteInfo.msg}</div>}
+          <div style={{ marginTop: 10 }}><Btn onClick={readList}>Read list →</Btn></div>
+        </div>
+      )}
+
+      {mode === "type" && (
+        <div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10 }}>
+            {rows.map((r, idx) => {
+              const cat = r.category || category;
+              const dup = r.name.trim() && existingSet.has(existingKey(r.name, cat, r.ml || (OIL_ML[cat] ? String(OIL_ML[cat]) : "")));
+              const small = { fontSize: 10.5, color: W.muted, marginBottom: 2 };
+              return (
+                <div key={r._k} style={{ background: "#fff", border: `1px solid ${W.border}`, borderRadius: 11, padding: 8 }}>
+                  <div style={{ display: "flex", gap: 6, marginBottom: 6, alignItems: "center" }}>
+                    <span style={{ fontSize: 11.5, color: W.muted, width: 18 }}>{idx + 1}.</span>
+                    <input aria-label="Name" style={{ ...cell, flex: 1 }} value={r.name} onChange={e => setRow(r._k, { name: e.target.value })} placeholder="Perfume name" />
+                    <button aria-label="Remove row" onClick={() => setRows(rs => rs.length > 1 ? rs.filter(x => x._k !== r._k) : rs)} style={{ background: "none", border: "none", color: W.muted, cursor: "pointer", fontSize: 16 }}>✕</button>
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: showMl ? "1.3fr 1.3fr 0.8fr 0.8fr" : "1.3fr 1.3fr 0.8fr", gap: 6 }}>
+                    <div><div style={small}>Price</div><input aria-label="Price" inputMode="decimal" style={cell} value={r.price} onChange={e => setRow(r._k, { price: e.target.value })} placeholder="0" /></div>
+                    <div><div style={small}>Cost</div><input aria-label="Cost" inputMode="decimal" style={cell} value={r.cost} onChange={e => setRow(r._k, { cost: e.target.value })} placeholder="0" /></div>
+                    <div><div style={small}>Qty</div><input aria-label="Qty" inputMode="numeric" style={cell} value={r.qty} onChange={e => setRow(r._k, { qty: e.target.value })} placeholder="1" /></div>
+                    {showMl && <div><div style={small}>ml</div><input aria-label="ml" inputMode="decimal" style={cell} value={r.ml} onChange={e => setRow(r._k, { ml: e.target.value })} placeholder="50" /></div>}
+                  </div>
+                  {(dup || (r.notes && r.notes.length > 0) || (r.problems && r.problems.length > 0)) && (
+                    <div style={{ fontSize: 11.5, color: r.problems && r.problems.length ? W.red : W.amber, marginTop: 6 }}>
+                      {dup && "Already in stock with the same name and size — this will add a separate item. "}
+                      {(r.problems || []).join("; ")} {(r.notes || []).join("; ")}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <button onClick={addRows} style={{ background: "none", border: `1px dashed ${W.border}`, borderRadius: 9, padding: "8px 14px", color: W.wine, fontWeight: 700, fontSize: 12.5, cursor: "pointer", fontFamily: "inherit", marginBottom: 12 }}>+ 5 more rows</button>
+        </div>
+      )}
+
+      {errors.length > 0 && (
+        <div style={{ background: W.redBg || "#fdecec", color: W.red, borderRadius: 10, padding: "10px 14px", fontSize: 12.5, marginBottom: 12 }}>
+          {errors.slice(0, 6).map((e, i) => <div key={i}>• {e}</div>)}
+          {errors.length > 6 && <div>…and {errors.length - 6} more</div>}
+        </div>
+      )}
+      {warnNoCost && (
+        <div style={{ background: W.amberBg, color: W.amber, borderRadius: 10, padding: "10px 14px", fontSize: 12.5, marginBottom: 12 }}>
+          {noCostCount} item{noCostCount !== 1 ? "s have" : " has"} no cost price, so profit on {noCostCount !== 1 ? "them" : "it"} will show as the full selling price. Tap <strong>Save</strong> again to continue anyway, or fill in the costs.
+        </div>
+      )}
+
+      <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 4 }}>
+        <div style={{ fontSize: 12.5, color: W.muted, flex: 1 }}>{filled.length} item{filled.length !== 1 ? "s" : ""} ready</div>
+        <Btn kind="ghost" onClick={onClose}>Cancel</Btn>
+        <Btn onClick={save}>{warnNoCost ? "Save anyway" : `Save ${filled.length || ""} item${filled.length !== 1 ? "s" : ""}`}</Btn>
+      </div>
+    </Modal>
   );
 }
 
@@ -1001,7 +1202,7 @@ function SizePopup({ initial, singleSize, onClose, onSave }) {
 }
 
 function catIcon(cat) {
-  const m = { Dresses: "👗", Tops: "👚", Bottoms: "👖", Footwear: "👠", Bags: "👜", Accessories: "🧣", Jewellery: "💍", Fragrance: "🌸", Other: "🏷" };
+  const m = { Dresses: "👗", Tops: "👚", Bottoms: "👖", Footwear: "👠", Bags: "👜", Accessories: "🧣", Jewellery: "💍", Fragrance: "🌸", Perfumes: "🌸", "Body Splash": "💦", "Perfume Oils (3ml)": "💧", "Perfume Oils (6ml)": "💧", "Perfume Oils (10ml)": "💧", Deodorants: "🧴", Other: "🏷" };
   return m[cat] || "🏷";
 }
 
@@ -1052,7 +1253,7 @@ function NewSale({ db, setDb, showToast, setTab, session, isAdmin }) {
     saveParked(parked.filter(p => p.id !== id));
   };
 
-  const available = products.filter(p => p.qty > 0 && p.name.toLowerCase().includes(search.toLowerCase()));
+  const available = products.filter(p => p.qty > 0 && (p.name.toLowerCase().includes(search.toLowerCase()) || (p.brand || "").toLowerCase().includes(search.toLowerCase())));
   const [sizePickFor, setSizePickFor] = useState(null); // product currently picking a size for
 
   const addToCart = (p) => {
@@ -1074,7 +1275,7 @@ function NewSale({ db, setDb, showToast, setTab, session, isAdmin }) {
         return prev.map(x => x.id === lineId ? { ...x, qty: x.qty + 1 } : x);
       }
       if (maxQty <= 0) { showToast("This size is out of stock", "err"); return prev; }
-      return [...prev, { id: lineId, productId: p.id, size, name: p.name, price: p.price, cost: p.cost, qty: 1, max: maxQty }];
+      return [...prev, { id: lineId, productId: p.id, size, name: saleName(p), price: p.price, cost: p.cost, qty: 1, max: maxQty }];
     });
     setSizePickFor(null);
   };
@@ -1174,7 +1375,7 @@ function NewSale({ db, setDb, showToast, setTab, session, isAdmin }) {
         {available.slice(0, 12).map(p => (
           <button key={p.id} onClick={() => addToCart(p)} style={{ background: "#fff", border: `1px solid ${W.border}`, borderRadius: 12, padding: "12px 10px", cursor: "pointer", textAlign: "left", fontFamily: "inherit" }}>
             <div style={{ fontSize: 22, marginBottom: 6 }}>{catIcon(p.category)}</div>
-            <div style={{ fontSize: 12.5, fontWeight: 700, color: W.ink, lineHeight: 1.2, marginBottom: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}{p.sizes?.length > 0 ? " ▸" : ""}</div>
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: W.ink, lineHeight: 1.2, marginBottom: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{saleName(p)}{p.sizes?.length > 0 ? " ▸" : ""}</div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span style={{ fontSize: 13, fontWeight: 800, color: W.wine }}>{GHS(p.price)}</span>
               <span style={{ fontSize: 10.5, color: W.muted }}>{p.sizes?.length > 0 ? `${p.sizes.length} sizes` : `${p.qty} left`}</span>

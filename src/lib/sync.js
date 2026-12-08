@@ -36,8 +36,10 @@ function enqueue(op) {
 export function pendingCount() { return loadOutbox().length; }
 
 // ── Table row mappers (app shape <-> Supabase row shape) ────────────────────
-const toProductRow = (p) => ({ id: p.id, shop_id: SHOP_ID, name: p.name, category: p.category, sku: p.sku, cost: p.cost, price: p.price, qty: p.qty, threshold: p.threshold, size: p.size, color: p.color, sizes: p.sizes || [], updated_at: new Date().toISOString() });
-const fromProductRow = (r) => ({ id: r.id, name: r.name, category: r.category, sku: r.sku, cost: r.cost, price: r.price, qty: r.qty, threshold: r.threshold, size: r.size, color: r.color, sizes: r.sizes || [] });
+const toProductRow = (p) => ({ id: p.id, shop_id: SHOP_ID, name: p.name, category: p.category, sku: p.sku, cost: p.cost, price: p.price, qty: p.qty, threshold: p.threshold, size: p.size, color: p.color, sizes: p.sizes || [], brand: p.brand || "", gender: p.gender || "", updated_at: new Date().toISOString() });
+// brand / gender are undefined (not "") when the Supabase columns don't exist yet, so pullAll can
+// tell "column missing" apart from "column empty" and keep this device's copy instead of wiping it.
+const fromProductRow = (r) => ({ id: r.id, name: r.name, category: r.category, sku: r.sku, cost: r.cost, price: r.price, qty: r.qty, threshold: r.threshold, size: r.size, color: r.color, sizes: r.sizes || [], brand: "brand" in r ? (r.brand || "") : undefined, gender: "gender" in r ? (r.gender || "") : undefined });
 
 const toSaleRow = (s) => ({ id: s.id, shop_id: SHOP_ID, date: s.date, items: s.items, subtotal: s.subtotal, discount: s.discount, total: s.total, profit: s.profit, pay_method: s.payMethod, customer_id: s.customerId, customer_name: s.customerName, sold_by: s.soldBy, channel: s.channel || "walkin" });
 const fromSaleRow = (r) => ({ id: r.id, date: r.date, items: r.items, subtotal: r.subtotal, discount: r.discount, total: r.total, profit: r.profit, payMethod: r.pay_method, customerId: r.customer_id, customerName: r.customer_name, soldBy: r.sold_by, channel: r.channel || "walkin" });
@@ -78,8 +80,17 @@ export async function pullAll() {
   const errors = [products.error, sales.error, customers.error, staff.error, settingsRes.error, returns.error].filter(Boolean);
   if (errors.length) throw errors[0];
 
+  // If the brand/gender columns haven't been created in Supabase yet, keep what this device has.
+  const cachedById = {};
+  (loadCache()?.products || []).forEach(p => { cachedById[p.id] = p; });
+  const mergedProducts = (products.data || []).map(fromProductRow).map(p => ({
+    ...p,
+    brand: p.brand !== undefined ? p.brand : (cachedById[p.id]?.brand || ""),
+    gender: p.gender !== undefined ? p.gender : (cachedById[p.id]?.gender || ""),
+  }));
+
   return {
-    products: (products.data || []).map(fromProductRow),
+    products: mergedProducts,
     sales: (sales.data || []).map(fromSaleRow),
     customers: (customers.data || []).map(fromCustomerRow),
     staff: (staff.data || []).map(fromStaffRow),
@@ -134,6 +145,15 @@ export async function pullAuditLog(limit = 200) {
 
 // ── Drain queue to Supabase whenever possible ────────────────────────────────
 let draining = false;
+
+// brand / gender were added after launch. Until the two columns exist in Supabase, a product
+// write that includes them is rejected — so we retry once without them instead of letting that
+// failure block every write queued behind it (sales, stock counts, ...).
+const OPTIONAL_PRODUCT_COLS = ["brand", "gender"];
+let optionalColsMissing = false;
+const isMissingColumn = (e) => !!e && (e.code === "PGRST204" || e.code === "42703" || /Could not find the '.*' column|column .* does not exist/i.test(e.message || ""));
+const stripOptional = (row) => { const r = { ...row }; OPTIONAL_PRODUCT_COLS.forEach(k => delete r[k]); return r; };
+export function extraColumnsMissing() { return optionalColsMissing; }
 export async function drainOutbox(onStatusChange) {
   if (draining) return;
   if (typeof navigator !== "undefined" && !navigator.onLine) return;
@@ -157,7 +177,13 @@ export async function drainOutbox(onStatusChange) {
       try {
         if (op.type === "upsert") {
           const conflictKey = op.table === "settings" ? "shop_id" : "id";
-          const { error } = await supabase.from(sbTable).upsert(op.row, { onConflict: conflictKey });
+          let row = op.row;
+          if (op.table === "products" && optionalColsMissing) row = stripOptional(row);
+          let { error } = await supabase.from(sbTable).upsert(row, { onConflict: conflictKey });
+          if (error && op.table === "products" && !optionalColsMissing && isMissingColumn(error)) {
+            optionalColsMissing = true;
+            ({ error } = await supabase.from(sbTable).upsert(stripOptional(op.row), { onConflict: conflictKey }));
+          }
           if (error) throw error;
         } else if (op.type === "delete") {
           const { error } = await supabase.from(sbTable).delete().eq("id", op.id);
